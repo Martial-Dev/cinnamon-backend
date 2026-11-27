@@ -3,6 +3,7 @@ const axios = require("axios");
 const crypto = require("crypto");
 
 const router = express.Router();
+const giftCardLedger = require("../services/giftCardLedger");
 
 const toSha512Upper = (value) =>
   crypto
@@ -548,7 +549,27 @@ router.post("/webhook", async (req, res) => {
       `[Payable Webhook] Invoice: ${invoiceNo}, Status: ${statusCode} (${statusMessage}), Amount: ${payableAmount} ${payableCurrency}`,
     );
 
-    // TODO: Update your database here with payment status
+    // Gift card purchases: activate only on a verified success notification
+    // whose amount and currency match the card's price.
+    if (String(invoiceNo || "").startsWith("GC-") && Number(statusCode) === 1) {
+      try {
+        const result = await giftCardLedger.activatePurchase({
+          invoiceId: invoiceNo,
+          amount: payableAmount,
+          currency: payableCurrency,
+          transactionId: payableTransactionId,
+          confirmedBy: "payable-webhook",
+        });
+        console.log(
+          `[Payable Webhook] Gift card ${invoiceNo}: ${result.activated ? "activated" : "already active"}`,
+        );
+      } catch (activationError) {
+        // Still acknowledge the notification; the admin sees the card as pending.
+        console.error(`[Payable Webhook] Gift card ${invoiceNo} not activated:`, activationError.message);
+      }
+    }
+
+    // TODO: Update orders here with payment status
     // Examples:
     // - if (statusCode === 1) update invoice as PAID
     // - if (statusCode === 2) update invoice as FAILED
@@ -566,3 +587,11 @@ router.post("/webhook", async (req, res) => {
 });
 
 module.exports = router;
+// Shared with gift card purchases, which build their payment server-side.
+module.exports.payable = {
+  getPayableConfig,
+  getCheckValue,
+  getSdkScriptUrl,
+  sanitizeOrderDescription,
+  isHttpsUrl,
+};

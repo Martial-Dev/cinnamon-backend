@@ -2,7 +2,9 @@ const express = require("express");
 const router = express.Router();
 const upload = require("../middleware/Multer");
 const Product = require("../models/Product");
-const uploadImageToFirebase = require("../utils/firebase").default;
+// utils/firebase exports the function itself (there is no .default).
+const firebaseUpload = require("../utils/firebase");
+const uploadImageToFirebase = firebaseUpload.default || firebaseUpload;
 const checkAuth = require("../middleware/check-auth");
 
 // Create a new product

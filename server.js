@@ -39,6 +39,13 @@ mongoose.connection.once("open", async () => {
   } catch (error) {
     console.warn("Unit collection check failed:", error.message);
   }
+  try {
+    const { seedBuiltInSkins } = require("./services/giftCardSkinSeed");
+    const created = await seedBuiltInSkins();
+    if (created.length) console.log(`Added gift card designs: ${created.join(", ")}`);
+  } catch (error) {
+    console.warn("Gift card design setup failed:", error.message);
+  }
 });
 
 // Import route modules
@@ -61,6 +68,8 @@ const poRoutes = require("./routes/purchase-order.js");
 const paymentNewRoutes = require("./routes/payment.js");
 const hashRoutes = require("./routes/hash.js");
 const batchRoutes = require("./routes/batches.js");
+const costingRoutes = require("./routes/costing.js");
+const giftCardRoutes = require("./routes/giftCards.js");
 const publicVerificationRoutes = require("./routes/public-verification.js");
 const blockchainService = require("./utils/blockchain");
 const batchBlockchainService = require("./utils/batchBlockchain");
@@ -93,6 +102,8 @@ app.use("/api/purchase-order", poRoutes);
 app.use("/api/payment", paymentNewRoutes);
 app.use("/api/hash", hashRoutes);
 app.use("/api/batches", batchRoutes);
+app.use("/api/costing", costingRoutes);
+app.use("/api/gift-cards", giftCardRoutes);
 app.use(
   "/api/public/verify",
   publicVerificationRoutes.createPublicVerificationRouter(),

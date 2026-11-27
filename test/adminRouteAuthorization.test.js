@@ -5,6 +5,7 @@ const test = require("node:test");
 const batchRoutes = require("../routes/batches");
 const hashRoutes = require("../routes/hash");
 const supplierRoutes = require("../routes/supplier");
+const costingRoutes = require("../routes/costing");
 
 const withServer = async (callback) => {
   process.env.JWT_SECRET = "route-authorization-test-secret";
@@ -12,6 +13,7 @@ const withServer = async (callback) => {
   app.use("/api/batches", batchRoutes);
   app.use("/api/hash", hashRoutes);
   app.use("/api/suppliers", supplierRoutes);
+  app.use("/api/costing", costingRoutes);
   const server = app.listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   const address = server.address();
@@ -49,6 +51,19 @@ test("legacy hash proofs and supplier details require administrator access", asy
     for (const url of requests) {
       const response = await fetch(url);
       assert.equal(response.status, 401);
+    }
+  });
+});
+
+test("costing and margin data require administrator access", async () => {
+  await withServer(async (baseUrl) => {
+    for (const path of ["sheets", "profitability", "material-prices", "settings", "sales-map"]) {
+      const url = `${baseUrl}/api/costing/${path}`;
+      assert.equal((await fetch(url)).status, 401);
+      const userRequest = await fetch(url, {
+        headers: { Authorization: `Bearer ${tokenFor("user")}` },
+      });
+      assert.equal(userRequest.status, 403);
     }
   });
 });

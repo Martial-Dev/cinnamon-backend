@@ -4,7 +4,16 @@ const Order = require("../models/Oder");
 const Product = require("../models/Product");
 const checkAuth = require("../middleware/check-auth");
 const User = require("../models/User");
-const uploadImageToFirebase = require("../utils/firebase").default;
+const mongoose = require("mongoose");
+const requireAdmin = require("../middleware/require-admin");
+const giftCardLedger = require("../services/giftCardLedger");
+const { maskCode } = require("../services/giftCardService");
+// Loaded on first use so the order routes work (and test) without Firebase
+// credentials. utils/firebase exports the function itself (there is no .default).
+const uploadImageToFirebase = (...args) => {
+  const firebaseUpload = require("../utils/firebase");
+  return (firebaseUpload.default || firebaseUpload)(...args);
+};
 const upload = require("../middleware/Multer");
 const Cart = require("../models/Cart");
 const transporter = require("../utils/mailer");
@@ -31,6 +40,39 @@ router.post(
       if (typeof items === "string") {
         items = JSON.parse(items);
       }
+
+      // Prices come from the product catalogue, not from the browser.
+      if (!Array.isArray(items) || !items.length) {
+        return res.status(400).json({ error: "Your order has no items." });
+      }
+      const productIds = items.map((it) => String(it.product || ""));
+      if (productIds.some((id) => !mongoose.isValidObjectId(id))) {
+        return res.status(400).json({ error: "An item in your order is invalid." });
+      }
+      const products = await Product.find({ _id: { $in: productIds } })
+        .select("productName price")
+        .lean();
+      const productById = new Map(products.map((p) => [String(p._id), p]));
+      try {
+        items = items.map((it) => {
+          const product = productById.get(String(it.product));
+          const quantity = Number(it.quantity);
+          if (!product) throw new Error("A product in your order is no longer available.");
+          if (!Number.isInteger(quantity) || quantity < 1) throw new Error("Invalid quantity.");
+          return {
+            product: product._id,
+            productName: product.productName,
+            quantity,
+            price: Number(product.price),
+          };
+        });
+      } catch (itemError) {
+        return res.status(400).json({ error: itemError.message });
+      }
+      const serverTotal =
+        Math.round(items.reduce((sum, it) => sum + it.price * it.quantity, 0) * 100) / 100;
+      const clientTotal = Number(req.body.total);
+      const giftCardCode = String(req.body.giftCardCode || "").trim();
 
       // Extract payment-related fields
       const paymentMethod = req.body.paymentMethod || "bank_transfer";
@@ -87,9 +129,10 @@ router.post(
 
       // Build order data
       const orderData = {
+        _id: new mongoose.Types.ObjectId(),
         user: userId,
         items,
-        total: req.body.total,
+        total: serverTotal,
         shippingAddress: user.address,
         proofImageUrl,
         proofPdfUrl,
@@ -117,9 +160,72 @@ router.post(
         orderData.paymentStatus = "Pending";
       }
 
-      // Create and save order
+      const notes = [];
+      if (Number.isFinite(clientTotal) && Math.abs(clientTotal - serverTotal) > 0.01) {
+        notes.push(`Checkout showed ${clientTotal} but catalogue prices total ${serverTotal}.`);
+      }
+
+      // Gift card: taken from the card's balance in one atomic step.
+      let giftCardApplied = 0;
+      if (giftCardCode) {
+        try {
+          const { amount, card } = await giftCardLedger.redeem({
+            code: giftCardCode,
+            maxAmount: serverTotal,
+            orderId: orderData._id,
+          });
+          giftCardApplied = amount;
+          orderData.giftCard = { cardId: card._id, code: maskCode(card.code), amount };
+        } catch (cardError) {
+          // Online payments were charged before this request; never drop the
+          // order. Keep it for an admin to settle instead.
+          if (paymentMethod !== "online" || !transactionId) {
+            return res.status(cardError.status || 400).json({ error: cardError.message });
+          }
+          orderData.paymentStatus = "Pending";
+          notes.push(
+            `Gift card couldn't be applied (${cardError.message}); collect ${Number(req.body.giftCardAmount) || 0} from the customer.`,
+          );
+        }
+      }
+      orderData.amountDue = Math.round((serverTotal - giftCardApplied) * 100) / 100;
+
+      if (giftCardApplied > 0 && orderData.amountDue <= 0) {
+        // Fully paid by gift card: no other payment involved.
+        orderData.paymentMethod = "gift_card";
+        orderData.paymentStatus = "Paid";
+        orderData.paymentConfirmedAt = new Date();
+        orderData.proofImageUrl = "";
+        orderData.proofPdfUrl = "";
+      } else if (giftCardApplied > 0 && paymentMethod === "online") {
+        // The gateway charged the rest before this order existed; if the card
+        // covered less than checkout expected, someone must collect the gap.
+        const expected = Number(req.body.giftCardAmount);
+        if (Number.isFinite(expected) && giftCardApplied + 0.01 < expected) {
+          orderData.paymentStatus = "Pending";
+          const gap = Math.round((expected - giftCardApplied) * 100) / 100;
+          notes.push(
+            `Gift card covered ${giftCardApplied} but checkout expected ${expected}; ${gap} still to collect.`,
+          );
+        }
+      }
+      if (paymentMethod === "gift_card" && orderData.amountDue > 0) {
+        // Checkout expected the card to cover everything, but it didn't.
+        orderData.paymentStatus = "Pending";
+        orderData.paymentConfirmedAt = undefined;
+        notes.push(`Gift card didn't cover the full total; ${orderData.amountDue} still due.`);
+      }
+      if (notes.length) orderData.paymentNote = notes.join(" ");
+
+      // Create and save order; give the gift card money back if that fails.
       const order = new Order(orderData);
-      const savedOrder = await order.save();
+      let savedOrder;
+      try {
+        savedOrder = await order.save();
+      } catch (saveError) {
+        if (giftCardApplied > 0) await giftCardLedger.refundOrder(orderData._id);
+        throw saveError;
+      }
 
       // Send order notification email
       try {
@@ -196,7 +302,7 @@ router.post(
                     <tr style="background: #f5f5f5; font-weight: bold;">
                       <td colspan="3" style="padding: 10px; text-align: right; border: 1px solid #ddd;">Total:</td>
                       <td style="padding: 10px; text-align: right; border: 1px solid #ddd; color: #8B4513;">$${
-                        req.body.total
+                        serverTotal
                       }</td>
                     </tr>
                   </tfoot>
@@ -279,21 +385,24 @@ router.post(
         }
       }
 
-      // Deduct product quantities
-      for (const item of items) {
-        await Product.findByIdAndUpdate(
-          item.product,
-          { $inc: { quantity: -item.quantity } },
-          { new: true },
+      // The order (and any gift card payment) is saved. Housekeeping below must
+      // not turn that into an error, or the customer may retry and pay twice.
+      try {
+        for (const item of items) {
+          await Product.findByIdAndUpdate(
+            item.product,
+            { $inc: { quantity: -item.quantity } },
+            { new: true },
+          );
+        }
+        const productIdsOrdered = items.map((item) => item.product);
+        await Cart.updateOne(
+          { userId: userId },
+          { $pull: { items: { productId: { $in: productIdsOrdered } } } },
         );
+      } catch (housekeepingError) {
+        console.error(`Order ${savedOrder._id}: stock/cart update failed:`, housekeepingError.message);
       }
-
-      // Remove ordered items from user's cart
-      const productIdsOrdered = items.map((item) => item.product);
-      await Cart.updateOne(
-        { userId: userId },
-        { $pull: { items: { productId: { $in: productIdsOrdered } } } },
-      );
 
       res.status(201).json(savedOrder);
     } catch (err) {
@@ -302,11 +411,11 @@ router.post(
   },
 );
 
-// Get all orders
-router.get("/", async (req, res) => {
+// Get all orders (admin)
+router.get("/", requireAdmin, async (req, res) => {
   try {
     const orders = await Order.find()
-      .populate("user")
+      .populate("user", "-password")
       .populate("items.product");
     res.json(orders);
   } catch (err) {
@@ -319,7 +428,7 @@ router.get("/user", checkAuth, async (req, res) => {
   try {
     const userId = req.userData.userId; // set by checkAuth middleware
     const orders = await Order.find({ user: userId })
-      .populate("user")
+      .populate("user", "-password")
       .populate("items.product");
     // Optionally transform items to include productName as in your other GET
     const ordersWithNames = orders.map((order) => {
@@ -341,13 +450,22 @@ router.get("/user", checkAuth, async (req, res) => {
   }
 });
 
-// Get a specific order by ID
+const isOwnerOrAdmin = (req, order) =>
+  req.userData?.role === "admin" ||
+  String(order.user?._id || order.user) === String(req.userData?.userId);
+
+// Get a specific order by ID (its customer or an admin)
 router.get("/:id", async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(404).json({ message: "Order not found" });
+    }
     const order = await Order.findById(req.params.id)
-      .populate("user")
+      .populate("user", "-password")
       .populate("items.product");
-    if (!order) return res.status(404).json({ message: "Order not found" });
+    if (!order || !isOwnerOrAdmin(req, order)) {
+      return res.status(404).json({ message: "Order not found" });
+    }
 
     // Transform items to include productName
     const orderObj = order.toObject();
@@ -367,28 +485,50 @@ router.get("/:id", async (req, res) => {
   }
 });
 
-// Update an order
-router.put("/:id", async (req, res) => {
+// Update an order (admin). Cancelling or refunding returns any gift card money.
+router.put("/:id", requireAdmin, async (req, res) => {
   try {
-    const updatedOrder = await Order.findByIdAndUpdate(
-      req.params.id,
-      req.body,
-      { new: true },
-    );
-    if (!updatedOrder)
+    if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(404).json({ message: "Order not found" });
+    }
+    const update = { ...(req.body || {}) };
+    // Gift card and pricing fields only change through checkout and refunds.
+    for (const field of ["giftCard", "amountDue", "total", "items", "user", "_id"]) delete update[field];
+    update.updatedAt = new Date();
+    const updatedOrder = await Order.findByIdAndUpdate(req.params.id, update, {
+      new: true,
+      runValidators: true,
+    });
+    if (!updatedOrder) return res.status(404).json({ message: "Order not found" });
+    if (
+      updatedOrder.giftCard?.amount > 0 &&
+      (updatedOrder.status === "Cancelled" || updatedOrder.paymentStatus === "Refunded")
+    ) {
+      await giftCardLedger.refundOrder(updatedOrder._id);
+    }
     res.json(updatedOrder);
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 });
 
-// Delete an order
+// Delete an order: an admin, or the customer while it's still pending.
 router.delete("/:id", async (req, res) => {
   try {
-    const deletedOrder = await Order.findByIdAndDelete(req.params.id);
-    if (!deletedOrder)
+    if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(404).json({ message: "Order not found" });
+    }
+    const order = await Order.findById(req.params.id);
+    if (!order || !isOwnerOrAdmin(req, order)) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+    if (req.userData?.role !== "admin" && order.status !== "Pending") {
+      return res
+        .status(400)
+        .json({ message: "This order is already being processed. Please contact us to cancel it." });
+    }
+    if (order.giftCard?.amount > 0) await giftCardLedger.refundOrder(order._id);
+    await Order.deleteOne({ _id: order._id });
     res.json({ message: "Order deleted" });
   } catch (err) {
     res.status(500).json({ error: err.message });

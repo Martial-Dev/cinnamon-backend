@@ -20,7 +20,7 @@ const orderSchema = new mongoose.Schema({
   // Payment Information
   paymentMethod: {
     type: String,
-    enum: ["online", "bank_transfer", "cash_on_delivery"],
+    enum: ["online", "bank_transfer", "cash_on_delivery", "gift_card"],
     // Default kept undefined to preserve existing behavior where not set
   },
   paymentStatus: {
@@ -49,6 +49,16 @@ const orderSchema = new mongoose.Schema({
   },
 
   shippingAddress: { type: String, required: true },
+
+  // Part (or all) of the total paid with a gift card. amountDue is the rest.
+  giftCard: {
+    cardId: { type: mongoose.Schema.Types.ObjectId, ref: "GiftCard" },
+    code: { type: String }, // masked, e.g. ••••-••••-JKMN
+    amount: { type: Number, default: 0 },
+  },
+  amountDue: { type: Number },
+  // Set when something needs an admin to check the payment.
+  paymentNote: { type: String },
 
   // Timestamps
   paymentConfirmedAt: { type: Date },
