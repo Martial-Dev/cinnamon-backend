@@ -180,12 +180,10 @@ exports.payOnline = async (req, res) => {
 
     // Must be the signed webhook (routes/payments.js /webhook): it's the only
     // notification that proves the amount paid.
-    const notifyUrl =
-      process.env.GIFT_CARD_NOTIFY_URL ||
-      (process.env.PUBLIC_API_URL ? `${process.env.PUBLIC_API_URL.replace(/\/+$/, "")}/api/payments/webhook` : "");
+    const notifyUrl = require("../routes/payments").payable.signedNotifyUrl();
     if (!isHttpsUrl(notifyUrl)) {
       throw badRequest(
-        "Online gift card payments need GIFT_CARD_NOTIFY_URL (an https address for /api/payments/webhook). Please pay by bank transfer for now.",
+        "Online gift card payments need PAYABLE_NOTIFY_URL (an https address for /api/payments/webhook). Please pay by bank transfer for now.",
         503,
       );
     }

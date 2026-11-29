@@ -1,7 +1,6 @@
 const express = require("express");
 const router = express.Router();
 const Order = require("../models/Oder");
-const Product = require("../models/Product");
 const checkAuth = require("../middleware/check-auth");
 const User = require("../models/User");
 const mongoose = require("mongoose");
@@ -15,8 +14,7 @@ const uploadImageToFirebase = (...args) => {
   return (firebaseUpload.default || firebaseUpload)(...args);
 };
 const upload = require("../middleware/Multer");
-const Cart = require("../models/Cart");
-const transporter = require("../utils/mailer");
+const orderPayments = require("../services/orderPayments");
 
 router.post(
   "/",
@@ -35,51 +33,26 @@ router.post(
           .json({ error: "User or shipping address not found." });
       }
 
-      // Parse items if sent as JSON string
-      let items = req.body.items;
-      if (typeof items === "string") {
-        items = JSON.parse(items);
+      // Card payments create their order first (POST /checkout) and are only
+      // marked paid by Payable's signed notification. Never trust a browser
+      // that says it has paid.
+      const paymentMethod = req.body.paymentMethod || "bank_transfer";
+      if (!["bank_transfer", "gift_card"].includes(paymentMethod)) {
+        return res
+          .status(400)
+          .json({ error: "Online payments start from checkout. Please try again." });
       }
 
       // Prices come from the product catalogue, not from the browser.
-      if (!Array.isArray(items) || !items.length) {
-        return res.status(400).json({ error: "Your order has no items." });
-      }
-      const productIds = items.map((it) => String(it.product || ""));
-      if (productIds.some((id) => !mongoose.isValidObjectId(id))) {
-        return res.status(400).json({ error: "An item in your order is invalid." });
-      }
-      const products = await Product.find({ _id: { $in: productIds } })
-        .select("productName price")
-        .lean();
-      const productById = new Map(products.map((p) => [String(p._id), p]));
+      let items;
+      let serverTotal;
       try {
-        items = items.map((it) => {
-          const product = productById.get(String(it.product));
-          const quantity = Number(it.quantity);
-          if (!product) throw new Error("A product in your order is no longer available.");
-          if (!Number.isInteger(quantity) || quantity < 1) throw new Error("Invalid quantity.");
-          return {
-            product: product._id,
-            productName: product.productName,
-            quantity,
-            price: Number(product.price),
-          };
-        });
+        ({ items, total: serverTotal } = await orderPayments.priceItems(req.body.items));
       } catch (itemError) {
-        return res.status(400).json({ error: itemError.message });
+        return res.status(itemError.status || 400).json({ error: itemError.message });
       }
-      const serverTotal =
-        Math.round(items.reduce((sum, it) => sum + it.price * it.quantity, 0) * 100) / 100;
       const clientTotal = Number(req.body.total);
       const giftCardCode = String(req.body.giftCardCode || "").trim();
-
-      // Extract payment-related fields
-      const paymentMethod = req.body.paymentMethod || "bank_transfer";
-      const transactionId = req.body.transactionId; // payableTransactionId
-      const payableOrderId = req.body.payableOrderId;
-      const invoiceId = req.body.invoiceId;
-      const incomingPaymentStatus = req.body.paymentStatus; // e.g., Paid for online
 
       // Upload proof image or PDF if provided
       let proofImageUrl = "";
@@ -102,32 +75,6 @@ router.post(
         }
       }
 
-      // For online payments, check idempotency if payment already confirmed
-      if (paymentMethod === "online" && transactionId) {
-        const confirmedPayment = await Order.findOne({
-          payableTransactionId: transactionId,
-          paymentStatus: "Paid",
-        });
-        if (confirmedPayment) {
-          return res.status(200).json({
-            message: "Order already created",
-            orderId: confirmedPayment._id,
-          });
-        }
-      }
-
-      // Check duplicate invoiceId
-      if (invoiceId) {
-        const existingInvoice = await Order.findOne({ invoiceId });
-        if (existingInvoice) {
-          return res.status(200).json({
-            message: "Order already exists",
-            orderId: existingInvoice._id,
-          });
-        }
-      }
-
-      // Build order data
       const orderData = {
         _id: new mongoose.Types.ObjectId(),
         user: userId,
@@ -137,28 +84,12 @@ router.post(
         proofImageUrl,
         proofPdfUrl,
         paymentMethod,
-        paymentStatus:
-          incomingPaymentStatus ||
-          (paymentMethod === "bank_transfer" ? "Pending" : "Paid"),
-        // default status
+        // Bank transfers wait for an admin to check the slip.
+        paymentStatus: "Pending",
         status: "Pending",
         createdAt: new Date(),
         updatedAt: new Date(),
       };
-
-      if (paymentMethod === "online") {
-        orderData.payableTransactionId = transactionId || undefined;
-        orderData.payableOrderId = payableOrderId || undefined;
-        orderData.invoiceId = invoiceId || undefined;
-        if (orderData.paymentStatus === "Paid") {
-          orderData.paymentConfirmedAt = new Date();
-        }
-      }
-
-      if (paymentMethod === "bank_transfer") {
-        // Ensure bank transfers are pending until manual verification
-        orderData.paymentStatus = "Pending";
-      }
 
       const notes = [];
       if (Number.isFinite(clientTotal) && Math.abs(clientTotal - serverTotal) > 0.01) {
@@ -177,16 +108,10 @@ router.post(
           giftCardApplied = amount;
           orderData.giftCard = { cardId: card._id, code: maskCode(card.code), amount };
         } catch (cardError) {
-          // Online payments were charged before this request; never drop the
-          // order. Keep it for an admin to settle instead.
-          if (paymentMethod !== "online" || !transactionId) {
-            return res.status(cardError.status || 400).json({ error: cardError.message });
-          }
-          orderData.paymentStatus = "Pending";
-          notes.push(
-            `Gift card couldn't be applied (${cardError.message}); collect ${Number(req.body.giftCardAmount) || 0} from the customer.`,
-          );
+          return res.status(cardError.status || 400).json({ error: cardError.message });
         }
+      } else if (paymentMethod === "gift_card") {
+        return res.status(400).json({ error: "Enter your gift card code." });
       }
       orderData.amountDue = Math.round((serverTotal - giftCardApplied) * 100) / 100;
 
@@ -197,22 +122,8 @@ router.post(
         orderData.paymentConfirmedAt = new Date();
         orderData.proofImageUrl = "";
         orderData.proofPdfUrl = "";
-      } else if (giftCardApplied > 0 && paymentMethod === "online") {
-        // The gateway charged the rest before this order existed; if the card
-        // covered less than checkout expected, someone must collect the gap.
-        const expected = Number(req.body.giftCardAmount);
-        if (Number.isFinite(expected) && giftCardApplied + 0.01 < expected) {
-          orderData.paymentStatus = "Pending";
-          const gap = Math.round((expected - giftCardApplied) * 100) / 100;
-          notes.push(
-            `Gift card covered ${giftCardApplied} but checkout expected ${expected}; ${gap} still to collect.`,
-          );
-        }
-      }
-      if (paymentMethod === "gift_card" && orderData.amountDue > 0) {
+      } else if (paymentMethod === "gift_card") {
         // Checkout expected the card to cover everything, but it didn't.
-        orderData.paymentStatus = "Pending";
-        orderData.paymentConfirmedAt = undefined;
         notes.push(`Gift card didn't cover the full total; ${orderData.amountDue} still due.`);
       }
       if (notes.length) orderData.paymentNote = notes.join(" ");
@@ -227,182 +138,10 @@ router.post(
         throw saveError;
       }
 
-      // Send order notification email
-      try {
-        const orderItemsHtml = items
-          .map(
-            (item) => `
-            <tr>
-              <td style="padding: 8px; border: 1px solid #ddd;">${
-                item.productName || "Product"
-              }</td>
-              <td style="padding: 8px; border: 1px solid #ddd; text-align: center;">${
-                item.quantity
-              }</td>
-              <td style="padding: 8px; border: 1px solid #ddd; text-align: right;">$${item.price.toFixed(
-                2,
-              )}</td>
-              <td style="padding: 8px; border: 1px solid #ddd; text-align: right;">$${(
-                item.price * item.quantity
-              ).toFixed(2)}</td>
-            </tr>
-          `,
-          )
-          .join("");
-
-        const mailOptions = {
-          from: process.env.SMTP_USER,
-          to: "canelaceylonbycinnamoninc@gmail.com",
-          subject: `New Order Received - Order #${savedOrder._id}`,
-          html: `
-            <div style="font-family: Arial, sans-serif; max-width: 700px; margin: 0 auto;">
-              <h2 style="color: #8B4513; border-bottom: 3px solid #8B4513; padding-bottom: 10px;">New Order Notification</h2>
-              
-              <div style="background: #f9f9f9; padding: 15px; margin: 20px 0; border-radius: 5px;">
-                <h3 style="color: #8B4513; margin-top: 0;">Order Details</h3>
-                <p><strong>Order ID:</strong> ${savedOrder._id}</p>
-                <p><strong>Customer:</strong> ${user.firstName} ${
-            user.lastName
-          }</p>
-                <p><strong>Email:</strong> ${user.email}</p>
-                <p><strong>Phone:</strong> ${user.contactNo || "N/A"}</p>
-                <p><strong>Payment Method:</strong> ${paymentMethod
-                  .replace("_", " ")
-                  .toUpperCase()}</p>
-                <p><strong>Payment Status:</strong> <span style="color: ${
-                  orderData.paymentStatus === "Paid" ? "#28a745" : "#ffc107"
-                }; font-weight: bold;">${orderData.paymentStatus}</span></p>
-                <p><strong>Order Date:</strong> ${new Date(
-                  savedOrder.createdAt,
-                ).toLocaleString()}</p>
-              </div>
-
-              <div style="margin: 20px 0;">
-                <h3 style="color: #8B4513;">Shipping Address</h3>
-                <p style="padding: 10px; background: #f9f9f9; border-left: 4px solid #8B4513;">${
-                  user.address
-                }</p>
-              </div>
-
-              <div style="margin: 20px 0;">
-                <h3 style="color: #8B4513;">Order Items</h3>
-                <table style="width: 100%; border-collapse: collapse; margin-top: 10px;">
-                  <thead>
-                    <tr style="background: #8B4513; color: white;">
-                      <th style="padding: 10px; text-align: left;">Product</th>
-                      <th style="padding: 10px; text-align: center;">Quantity</th>
-                      <th style="padding: 10px; text-align: right;">Price</th>
-                      <th style="padding: 10px; text-align: right;">Subtotal</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${orderItemsHtml}
-                  </tbody>
-                  <tfoot>
-                    <tr style="background: #f5f5f5; font-weight: bold;">
-                      <td colspan="3" style="padding: 10px; text-align: right; border: 1px solid #ddd;">Total:</td>
-                      <td style="padding: 10px; text-align: right; border: 1px solid #ddd; color: #8B4513;">$${
-                        serverTotal
-                      }</td>
-                    </tr>
-                  </tfoot>
-                </table>
-              </div>
-
-              ${
-                proofImageUrl || proofPdfUrl
-                  ? `
-              <div style="margin: 20px 0;">
-                <h3 style="color: #8B4513;">Payment Proof</h3>
-                <p><a href="${
-                  proofImageUrl || proofPdfUrl
-                }" style="color: #8B4513; text-decoration: underline;">View Payment Proof</a></p>
-              </div>
-              `
-                  : ""
-              }
-
-              ${
-                transactionId
-                  ? `
-              <div style="margin: 20px 0;">
-                <h3 style="color: #8B4513;">Transaction Details</h3>
-                <p><strong>Transaction ID:</strong> ${transactionId}</p>
-                ${
-                  payableOrderId
-                    ? `<p><strong>Order ID:</strong> ${payableOrderId}</p>`
-                    : ""
-                }
-                ${
-                  invoiceId
-                    ? `<p><strong>Invoice ID:</strong> ${invoiceId}</p>`
-                    : ""
-                }
-              </div>
-              `
-                  : ""
-              }
-
-              <div style="margin-top: 30px; padding-top: 20px; border-top: 1px solid #ddd; color: #666; font-size: 12px;">
-                <p>This is an automated notification from Canela Ceylon Online Store</p>
-                <p>Please log in to the admin panel to process this order</p>
-              </div>
-            </div>
-          `,
-        };
-
-        await transporter.sendMail(mailOptions);
-        console.log(
-          `Order notification email sent for order ${savedOrder._id}`,
-        );
-      } catch (emailError) {
-        console.error("Failed to send order notification email:", emailError);
-        // Try sending to fallback email
-        try {
-          const fallbackMailOptions = {
-            from: process.env.SMTP_USER,
-            to: "vimukthideshanpeiris@gmail.com",
-            subject: `New Order Received - Order #${savedOrder._id}`,
-            html: `
-              <div style="font-family: Arial, sans-serif;">
-                <h2 style="color: #8B4513;">New Order Notification</h2>
-                <p><strong>Order ID:</strong> ${savedOrder._id}</p>
-                <p><strong>Customer:</strong> ${user.firstName} ${user.lastName}</p>
-                <p><strong>Total:</strong> $${req.body.total}</p>
-                <p><strong>Payment Method:</strong> ${paymentMethod}</p>
-                <p><strong>Payment Status:</strong> ${orderData.paymentStatus}</p>
-                <p>Please check the admin panel for full order details.</p>
-                <p style="color: red; font-size: 12px;">Note: This was sent to fallback email as primary email failed.</p>
-              </div>
-            `,
-          };
-          await transporter.sendMail(fallbackMailOptions);
-          console.log(
-            `Order notification sent to fallback email for order ${savedOrder._id}`,
-          );
-        } catch (fallbackError) {
-          console.error("Failed to send to fallback email:", fallbackError);
-        }
-      }
-
-      // The order (and any gift card payment) is saved. Housekeeping below must
-      // not turn that into an error, or the customer may retry and pay twice.
-      try {
-        for (const item of items) {
-          await Product.findByIdAndUpdate(
-            item.product,
-            { $inc: { quantity: -item.quantity } },
-            { new: true },
-          );
-        }
-        const productIdsOrdered = items.map((item) => item.product);
-        await Cart.updateOne(
-          { userId: userId },
-          { $pull: { items: { productId: { $in: productIdsOrdered } } } },
-        );
-      } catch (housekeepingError) {
-        console.error(`Order ${savedOrder._id}: stock/cart update failed:`, housekeepingError.message);
-      }
+      // The order (and any gift card payment) is saved. Email and housekeeping
+      // must not turn that into an error, or the customer may retry and pay twice.
+      await orderPayments.sendOrderEmail(savedOrder, user);
+      await orderPayments.applyStockAndCart(savedOrder);
 
       res.status(201).json(savedOrder);
     } catch (err) {
@@ -410,6 +149,97 @@ router.post(
     }
   },
 );
+
+/**
+ * Card payment, step 1: create the order (Not Paid) and return the Payable
+ * payment for exactly the amount still due. Payable's signed notification to
+ * /api/payments/webhook marks it Paid (step 2).
+ */
+router.post("/checkout", checkAuth, async (req, res) => {
+  try {
+    const { payable } = require("./payments");
+    const config = payable.getPayableConfig(req.body?.testMode);
+    if (!config.valid) {
+      return res.status(503).json({ error: "Online payment isn't available right now. Please pay by bank transfer." });
+    }
+    const notifyUrl = payable.signedNotifyUrl();
+    if (!payable.isHttpsUrl(notifyUrl)) {
+      console.error("Online checkout: set PAYABLE_NOTIFY_URL (https .../api/payments/webhook)");
+      return res.status(503).json({ error: "Online payment isn't available right now. Please pay by bank transfer." });
+    }
+
+    await orderPayments.expireStaleUnpaidOrders().catch((e) => console.error("Expiring unpaid orders:", e.message));
+
+    const { order, user } = await orderPayments.createUnpaidOnlineOrder({
+      userId: req.userData.userId,
+      rawItems: req.body?.items,
+      giftCardCode: req.body?.giftCardCode,
+    });
+
+    const base = payable.isHttpsUrl(req.body?.returnUrl)
+      ? req.body.returnUrl
+      : process.env.PAYMENT_RETURN_URL || "";
+    const returnUrl = base ? `${base}${base.includes("?") ? "&" : "?"}order=${order._id}` : "";
+    const amount = Number(order.amountDue).toFixed(2);
+    const currencyCode = "LKR";
+
+    res.status(201).json({
+      orderId: order._id,
+      invoiceId: order.invoiceId,
+      amountDue: order.amountDue,
+      sdkUrl: payable.getSdkScriptUrl(config.testMode),
+      testMode: config.testMode,
+      payment: {
+        notifyUrl,
+        returnUrl,
+        merchantKey: config.merchantKey,
+        checkValue: payable.getCheckValue({
+          merchantKey: config.merchantKey,
+          merchantToken: config.merchantToken,
+          invoiceId: order.invoiceId,
+          amount,
+          currencyCode,
+        }),
+        invoiceId: order.invoiceId,
+        orderDescription: payable.sanitizeOrderDescription(
+          order.items.map((i) => `${i.quantity} x ${i.productName}`).join(", "),
+        ),
+        amount,
+        currencyCode,
+        paymentType: "1",
+        customerFirstName: user.firstName || "Customer",
+        customerLastName: user.lastName || "Customer",
+        customerEmail: user.email,
+        customerMobilePhone: user.contactNo || "0000000000",
+        billingAddressStreet: user.address,
+        billingAddressCity: "Colombo",
+        billingAddressCountry: "LKA",
+        ...(user.postalCode ? { billingAddressPostcodeZip: user.postalCode } : {}),
+      },
+    });
+  } catch (err) {
+    const status = err.status || 500;
+    if (status >= 500) console.error("Online checkout failed:", err);
+    res.status(status).json({ error: status < 500 ? err.message : "Couldn't start the payment. Please try again." });
+  }
+});
+
+/** The customer left the payment window: cancel their unpaid card order. */
+router.post("/:id/cancel", checkAuth, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+    const order = await Order.findById(req.params.id).select("user paymentStatus status").lean();
+    if (!order || String(order.user) !== String(req.userData.userId)) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+    const cancelled = await orderPayments.cancelUnpaidOrder(order._id, "Customer left the payment page.");
+    res.json({ cancelled });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // Get all orders (admin)
 router.get("/", requireAdmin, async (req, res) => {

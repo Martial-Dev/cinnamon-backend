@@ -46,6 +46,15 @@ mongoose.connection.once("open", async () => {
   } catch (error) {
     console.warn("Gift card design setup failed:", error.message);
   }
+
+  // Cancel card orders left unpaid (and give back any gift card money).
+  const { expireStaleUnpaidOrders } = require("./services/orderPayments");
+  const expireUnpaid = () =>
+    expireStaleUnpaidOrders()
+      .then((n) => n && console.log(`Cancelled ${n} unpaid online order(s).`))
+      .catch((error) => console.warn("Expiring unpaid orders failed:", error.message));
+  expireUnpaid();
+  setInterval(expireUnpaid, 15 * 60 * 1000).unref();
 });
 
 // Import route modules

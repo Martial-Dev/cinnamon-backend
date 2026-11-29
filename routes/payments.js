@@ -4,6 +4,7 @@ const crypto = require("crypto");
 
 const router = express.Router();
 const giftCardLedger = require("../services/giftCardLedger");
+const orderPayments = require("../services/orderPayments");
 
 const toSha512Upper = (value) =>
   crypto
@@ -569,11 +570,22 @@ router.post("/webhook", async (req, res) => {
       }
     }
 
-    // TODO: Update orders here with payment status
-    // Examples:
-    // - if (statusCode === 1) update invoice as PAID
-    // - if (statusCode === 2) update invoice as FAILED
-    // - if (statusCode === 7) update invoice as REFUNDED
+    // Shop orders: the only place an online order becomes Paid.
+    if (orderPayments.isOrderInvoice(invoiceNo)) {
+      if (Number(statusCode) === 1) {
+        const result = await orderPayments.confirmOnlinePayment({
+          invoiceId: invoiceNo,
+          amount: payableAmount,
+          currency: payableCurrency,
+          transactionId: payableTransactionId,
+          payableOrderId,
+        });
+        console.log(`[Payable Webhook] Order ${invoiceNo}:`, JSON.stringify(result));
+      } else {
+        // Not paid: the unpaid order expires (and refunds any gift card) on its own.
+        console.log(`[Payable Webhook] Order ${invoiceNo} not paid (status ${statusCode}).`);
+      }
+    }
 
     // Send success response to Payable per SDK spec
     return res.status(200).json({ Status: 200 });
@@ -588,7 +600,16 @@ router.post("/webhook", async (req, res) => {
 
 module.exports = router;
 // Shared with gift card purchases, which build their payment server-side.
+/** Payable must notify the signed webhook; it's the only proof of what was paid. */
+const signedNotifyUrl = () =>
+  process.env.PAYABLE_NOTIFY_URL ||
+  process.env.GIFT_CARD_NOTIFY_URL ||
+  (process.env.PUBLIC_API_URL
+    ? `${process.env.PUBLIC_API_URL.replace(/\/+$/, "")}/api/payments/webhook`
+    : "");
+
 module.exports.payable = {
+  signedNotifyUrl,
   getPayableConfig,
   getCheckValue,
   getSdkScriptUrl,

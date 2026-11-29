@@ -209,8 +209,7 @@ test("checkout prices come from the catalogue and a covering gift card pays it a
               const response = await post(url, {
                 items: [{ product: String(PRODUCT_ID), quantity: 2, price: 1 }],
                 total: 2,
-                paymentMethod: "online",
-                paymentStatus: "Paid",
+                paymentMethod: "gift_card",
                 giftCardCode: "ABCD-EFGH-JKMN",
               });
               assert.equal(response.status, 201);
@@ -223,33 +222,6 @@ test("checkout prices come from the catalogue and a covering gift card pays it a
               assert.equal(order.paymentMethod, "gift_card");
               assert.equal(order.paymentStatus, "Paid");
               assert.match(order.paymentNote, /catalogue prices total 3000/);
-            }),
-          ),
-        ),
-      ),
-    ),
-  ));
-});
-
-test("an online order is held for review if the card covered less than checkout expected", async () => {
-  const saved = [];
-  const stubs = orderStubs(saved);
-  await stub(Cart, { updateOne: async () => ({}) }, () => stub(transporter, { sendMail: async () => ({}) }, () =>
-    stub(Product, stubs.product, () =>
-      stub(User, stubs.user, () =>
-        stub(Order.prototype, stubs.orderProto, () =>
-          stub(ledger, { redeem: async () => ({ amount: 500, card: activeCard() }) }, () =>
-            withOrderApi(async (url) => {
-              await post(url, {
-                items: [{ product: String(PRODUCT_ID), quantity: 2 }],
-                paymentMethod: "online",
-                paymentStatus: "Paid",
-                giftCardCode: "ABCDEFGHJKMN",
-                giftCardAmount: 1000,
-              });
-              assert.equal(saved[0].paymentStatus, "Pending");
-              assert.equal(saved[0].amountDue, 2500);
-              assert.match(saved[0].paymentNote, /500 still to collect/);
             }),
           ),
         ),
