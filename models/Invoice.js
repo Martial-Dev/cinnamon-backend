@@ -17,6 +17,7 @@ const invoiceSchema = new mongoose.Schema(
       enum: ["unpaid", "paid", "pending", "failed"],
       default: "unpaid",
     },
+    paidAt: { type: Date },
     type: {
       type: String,
       enum: ["PROFORMA", "COMMERCIAL"],

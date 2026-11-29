@@ -2,6 +2,9 @@ const express = require("express");
 const router = express.Router();
 const Invoice = require("../models/Invoice");
 const Order = require("../models/Oder");
+const requireAdmin = require("../middleware/require-admin");
+
+const PAYMENT_STATUSES = ["unpaid", "paid", "pending", "failed"];
 
 // Create a new invoice
 router.post("/", async (req, res) => {
@@ -129,8 +132,34 @@ router.get("/:id", async (req, res) => {
   }
 });
 
+// Change only an invoice's payment status (admin), e.g. unpaid -> paid.
+router.patch("/:id/payment-status", requireAdmin, async (req, res) => {
+  const { paymentStatus } = req.body || {};
+  if (!PAYMENT_STATUSES.includes(paymentStatus)) {
+    return res.status(400).json({
+      message: `paymentStatus must be one of: ${PAYMENT_STATUSES.join(", ")}`,
+    });
+  }
+  try {
+    const update =
+      paymentStatus === "paid"
+        ? { $set: { paymentStatus, paidAt: new Date() } }
+        : { $set: { paymentStatus }, $unset: { paidAt: 1 } };
+    const invoice = await Invoice.findByIdAndUpdate(req.params.id, update, {
+      new: true,
+      runValidators: true,
+    });
+    if (!invoice) {
+      return res.status(404).json({ message: "Invoice not found" });
+    }
+    res.status(200).json(invoice);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // Update an invoice by ID
-router.put("/:id", async (req, res) => {
+router.put("/:id", requireAdmin, async (req, res) => {
   try {
     const updatedInvoice = await Invoice.findByIdAndUpdate(
       req.params.id,
@@ -147,7 +176,7 @@ router.put("/:id", async (req, res) => {
 });
 
 // Delete an invoice by ID
-router.delete("/:id", async (req, res) => {
+router.delete("/:id", requireAdmin, async (req, res) => {
   try {
     const deletedInvoice = await Invoice.findByIdAndDelete(req.params.id);
     if (!deletedInvoice) {
